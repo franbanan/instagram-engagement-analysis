@@ -36,13 +36,12 @@ MEDIA_FIELDS = (
     "like_count,comments_count"
 )
 
-# Valid insight metrics differ by media type (e.g. only Reels support watch-time)
+# Valid insight metrics differ by media type
 INSIGHT_METRICS_BY_TYPE = {
     "IMAGE": ["reach", "saved", "shares", "profile_visits", "profile_activity"],
     "CAROUSEL_ALBUM": ["reach", "saved", "shares", "profile_visits", "profile_activity"],
-    "VIDEO": ["reach", "saved", "shares", "plays", "profile_visits", "profile_activity"],
-    "REELS": ["reach", "saved", "shares", "plays", "ig_reels_avg_watch_time",
-               "ig_reels_video_view_total_time", "profile_visits", "profile_activity"],
+    "VIDEO": ["reach", "saved", "shares", "profile_visits", "profile_activity"],
+    "REELS": ["reach", "saved", "shares", "profile_visits", "profile_activity"],
 }
 
 
@@ -72,29 +71,42 @@ def get_all_media(ig_id: str, token: str) -> list[dict]:
     return media
 
 
-def get_insights(media_id: str, media_type: str, media_product_type: str, token: str) -> dict:
-    """Fetch available insight metrics for a single post. Returns {} on failure."""
-    metric_key = media_product_type if media_product_type in INSIGHT_METRICS_BY_TYPE else media_type
-    metrics = INSIGHT_METRICS_BY_TYPE.get(metric_key, ["reach", "saved", "shares"])
-
-    url = f"{BASE_URL}/{media_id}/insights"
+def _request_insights(url: str, metrics: list[str], token: str) -> dict:
+    """Make a single insights API call for the given metric list. Returns (data, ok)."""
     params = {"metric": ",".join(metrics), "access_token": token}
-
     for attempt in range(3):
         try:
             resp = requests.get(url, params=params, timeout=15)
             data = resp.json()
-            break
+            return data
         except requests.exceptions.RequestException:
             if attempt < 2:
-                time.sleep(3 * (attempt + 1))  # back off: 3s, 6s
+                time.sleep(3 * (attempt + 1))
                 continue
-            print(f"    Network error on {media_id}, skipping insights for this post.")
-            return {}
+            return {"error": {"message": "network error"}}
+    return {"error": {"message": "unknown"}}
+
+
+def get_insights(media_id: str, media_type: str, media_product_type: str, token: str) -> dict:
+    """Fetch available insight metrics for a single post.
+    """
+    metric_key = media_product_type if media_product_type in INSIGHT_METRICS_BY_TYPE else media_type
+    metrics = INSIGHT_METRICS_BY_TYPE.get(metric_key, ["reach", "saved", "shares"])
+    url = f"{BASE_URL}/{media_id}/insights"
+
+    data = _request_insights(url, metrics, token)
 
     if "error" in data:
-        # some metrics are invalid for certain post types; not fatal
-        return {}
+        # Batch failed - retry metric-by-metric, keeping whatever succeeds
+        result = {}
+        for metric in metrics:
+            single = _request_insights(url, [metric], token)
+            if "error" not in single:
+                for item in single.get("data", []):
+                    values = item.get("values", [])
+                    if values:
+                        result[item.get("name")] = values[0].get("value")
+        return result
 
     result = {}
     for item in data.get("data", []):
@@ -137,7 +149,6 @@ def fetch_account(account: dict) -> pd.DataFrame:
             "reach": insights.get("reach"),
             "saved": insights.get("saved"),
             "shares": insights.get("shares"),
-            "plays": insights.get("plays"),
             "profile_visits": insights.get("profile_visits"),
         })
         if i % 25 == 0:
